@@ -7,3 +7,6 @@
 log.txt
 state.txt
 *.reg
+
+# Python
+__pycache__/

@@ -1,4 +1,4 @@
-// Fan Lights - turns the motherboard-driven RGB lights on or off and keeps them off.
+// Fan Lights - turns the RGB lights of coolers and case fans on or off and keeps them off.
 // C# 5 / .NET Framework 4.x. Build with build.cmd. No administrator rights needed.
 using System;
 using System.Collections.Generic;
@@ -103,6 +103,36 @@ namespace FanLights
         public int Attempts;
     }
 
+    /// <summary>Lets only one copy of this app talk to the lights at a time.</summary>
+    internal static class Gate
+    {
+        public static void Run(Action action)
+        {
+            using (Mutex gate = new Mutex(false, @"Local\FanLights.Controller"))
+            {
+                bool owned = false;
+                try
+                {
+                    try { owned = gate.WaitOne(10000); }
+                    catch (AbandonedMutexException) { owned = true; }
+                    if (!owned)
+                        throw new IOException("The lighting controller is busy. Please try again.");
+                    action();
+                }
+                finally
+                {
+                    if (owned) gate.ReleaseMutex();
+                }
+            }
+        }
+    }
+
+    /// <summary>This PC does not have the controller at all.</summary>
+    internal sealed class ControllerMissingException : IOException
+    {
+        public ControllerMissingException(string message) : base(message) { }
+    }
+
     /// <summary>The Gigabyte/ITE RGB controller, reached through its vendor HID collection.</summary>
     internal sealed class Controller : IDisposable
     {
@@ -126,23 +156,11 @@ namespace FanLights
         /// <summary>Runs an action on the controller while no other copy of this app is using it.</summary>
         public static void Use(Action<Controller> action)
         {
-            using (Mutex gate = new Mutex(false, @"Local\FanLights.Controller"))
+            Gate.Run(delegate
             {
-                bool owned = false;
-                try
-                {
-                    try { owned = gate.WaitOne(10000); }
-                    catch (AbandonedMutexException) { owned = true; }
-                    if (!owned)
-                        throw new IOException("The lighting controller is busy. Please try again.");
-                    using (Controller c = Open())
-                        action(c);
-                }
-                finally
-                {
-                    if (owned) gate.ReleaseMutex();
-                }
-            }
+                using (Controller c = Open())
+                    action(c);
+            });
         }
 
         /// <summary>Throws if this PC does not have the controller. Sends nothing.</summary>
@@ -228,6 +246,7 @@ namespace FanLights
                 throw new IOException("Could not list HID devices: " + LastError());
 
             string openError = null;
+            bool seen = false;
             try
             {
                 Native.InterfaceData item = new Native.InterfaceData();
@@ -237,6 +256,7 @@ namespace FanLights
                     string path = GetPath(set, ref item);
                     if (path == null || path.IndexOf("vid_048d&pid_5711", StringComparison.OrdinalIgnoreCase) < 0)
                         continue;
+                    seen = true;
 
                     SafeFileHandle h = Native.CreateFile(path, Native.GenericReadWrite, Native.ShareReadWrite,
                         IntPtr.Zero, Native.OpenExisting, 0, IntPtr.Zero);
@@ -256,7 +276,9 @@ namespace FanLights
                 Native.SetupDiDestroyDeviceInfoList(set);
             }
 
-            throw new IOException("The Gigabyte lighting controller (USB 048D:5711) was not found or could not be opened."
+            if (!seen)
+                throw new ControllerMissingException("The Gigabyte lighting controller (USB 048D:5711) was not found.");
+            throw new IOException("The Gigabyte lighting controller (USB 048D:5711) could not be opened."
                 + (openError == null ? "" : " " + openError));
         }
 
@@ -299,6 +321,80 @@ namespace FanLights
             {
                 Native.HidD_FreePreparsedData(parsed);
             }
+        }
+    }
+
+    // --------------------------------------------------------------- backends
+
+    /// <summary>No lights that this app can switch. Nothing on the PC may be changed in that case.</summary>
+    internal sealed class NoLightsException : IOException
+    {
+        public NoLightsException(string message) : base(message) { }
+    }
+
+    /// <summary>One or more devices did not switch.</summary>
+    internal sealed class LightsFailedException : IOException
+    {
+        public LightsFailedException(string message) : base(message) { }
+    }
+
+    /// <summary>A way to reach the lights.</summary>
+    internal abstract class Backend
+    {
+        private static readonly OpenRgbBackend OpenRgb = new OpenRgbBackend();
+        private static volatile bool directSeen;
+
+        /// <summary>True once the Gigabyte controller was found; OpenRGB is then never used.</summary>
+        public static bool IsDirect { get { return directSeen; } }
+
+        /// <summary>The Gigabyte controller if this PC has it, otherwise OpenRGB. Only looks, never switches.</summary>
+        public static Backend Find()
+        {
+            try
+            {
+                Controller.CheckPresent();
+                directSeen = true;
+            }
+            catch (ControllerMissingException)
+            {
+                if (directSeen) throw;
+                OpenRgb.CheckPresent();
+                return OpenRgb;
+            }
+            return new DirectBackend();
+        }
+
+        public abstract string Description { get; }
+        public abstract void CheckPresent();
+        public abstract string Details();
+
+        /// <summary>Throws unless every device was switched. Settings that outlast a power cut are only
+        /// written for a click by the user.</summary>
+        public abstract void Set(bool on, bool byUser);
+    }
+
+    internal sealed class DirectBackend : Backend
+    {
+        public override string Description { get { return "Gigabyte motherboard lighting"; } }
+
+        public override void CheckPresent()
+        {
+            Controller.CheckPresent();
+        }
+
+        public override void Set(bool on, bool byUser)
+        {
+            Controller.Use(delegate(Controller c) { c.SetLights(on, byUser); });
+        }
+
+        public override string Details()
+        {
+            ControllerInfo info = null;
+            Controller.Use(delegate(Controller c) { info = c.QueryInfo(); });
+            return "INFO product=\"" + info.Product + "\" flags=0x" + info.Flags.ToString("X2")
+                + " canSave=" + ((info.Flags & Protocol.FlagSave) != 0)
+                + " lampArray=" + ((info.Flags & Protocol.FlagLampArray) != 0) + " attempts=" + info.Attempts
+                + "\r\nINFO raw " + Text.Hex(info.Raw);
         }
     }
 
@@ -426,11 +522,17 @@ namespace FanLights
 
         public static void Save(bool on)
         {
+            WriteFile(StateFile, on ? "on" : "off");
+        }
+
+        /// <summary>Replaces a file in one step, so that a crash cannot leave half of it.</summary>
+        public static void WriteFile(string path, string text)
+        {
             Directory.CreateDirectory(Folder);
-            string temp = StateFile + ".tmp";
-            File.WriteAllText(temp, on ? "on" : "off");
-            if (File.Exists(StateFile)) File.Replace(temp, StateFile, null);
-            else File.Move(temp, StateFile);
+            string temp = path + ".tmp";
+            File.WriteAllText(temp, text);
+            if (File.Exists(path)) File.Replace(temp, path, null);
+            else File.Move(temp, path);
         }
 
         /// <summary>Logging must never stop the lights from being switched, so failures are ignored.</summary>
@@ -613,26 +715,27 @@ namespace FanLights
         {
             if (SignalRgb.IsRunning())
                 throw new InvalidOperationException("SignalRGB is running. Close it first, or use the Fan Lights window.");
-            Controller.CheckPresent();
+            Backend.Find();
             Store.Save(on);
             Send(on);
         }
 
-        /// <summary>Sends the user's choice and saves it in the controller.</summary>
+        /// <summary>Sends the user's choice; on the Gigabyte controller it is also saved in the controller.</summary>
         public static void Send(bool on)
         {
-            Controller.Use(delegate(Controller c) { c.SetLights(on, true); });
+            Backend lights = Backend.Find();
+            Gate.Run(delegate { lights.Set(on, true); });
             Store.Log("Lights turned " + (on ? "ON" : "OFF") + " by user.");
         }
 
         /// <summary>
         /// Everything a click needs before the lights can be switched. Changes nothing and throws if
-        /// this PC has no supported controller. Also throws if the choice cannot be saved, because it
+        /// this PC has no lights it can switch. Also throws if the choice cannot be saved, because it
         /// would then not last. Returns lesser problems, or null.
         /// </summary>
         public static string Prepare(bool on)
         {
-            Controller.CheckPresent();
+            Backend.Find();
             try { Store.Save(on); }
             catch (Exception ex) { throw new IOException("The choice could not be saved: " + ex.Message, ex); }
             List<string> problems = new List<string>();
@@ -644,10 +747,11 @@ namespace FanLights
         /// <summary>Sends OFF again if that is still the saved choice. Never writes to flash.</summary>
         public static void ReapplyOff()
         {
-            Controller.Use(delegate(Controller c)
+            Backend lights = Backend.Find();
+            Gate.Run(delegate
             {
-                // Checked while holding the controller, so it cannot undo a newer ON.
-                if (Store.WantsOff()) c.SetLights(false, false);
+                // Checked while holding the gate, so it cannot undo a newer ON.
+                if (Store.WantsOff()) lights.Set(false, false);
             });
         }
 
@@ -668,6 +772,7 @@ namespace FanLights
 
         private readonly Button toggle = new Button();
         private readonly Label message = new Label();
+        private readonly Label devices = new Label();
         private readonly NotifyIcon tray = new NotifyIcon();
         private readonly MenuItem onItem;
         private readonly MenuItem offItem;
@@ -680,6 +785,7 @@ namespace FanLights
         private int step;
         private bool busy;         // a worker is using the controller or the settings
         private bool resend;
+        private bool toldFailure;  // the user was told that keeping OFF does not work
         private bool wantsOff;
         private bool offConfirmed;
         private bool conflict;     // OFF is wanted, but SignalRGB is running
@@ -701,7 +807,7 @@ namespace FanLights
             Text = "Fan Lights";
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(340, 230);
+            ClientSize = new Size(340, 290);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -714,7 +820,14 @@ namespace FanLights
             message.SetBounds(20, 148, 300, 74);
             message.TextAlign = ContentAlignment.TopCenter;
             Controls.Add(toggle);
+            message.AutoEllipsis = true;
             Controls.Add(message);
+            devices.SetBounds(20, 226, 300, 56);
+            devices.TextAlign = ContentAlignment.TopCenter;
+            devices.ForeColor = SystemColors.GrayText;
+            devices.AutoEllipsis = true;
+            devices.Text = "Looking for lights...";
+            Controls.Add(devices);
 
             onItem = new MenuItem("Turn on", delegate { Choose(true); });
             offItem = new MenuItem("Turn off", delegate { Choose(false); });
@@ -736,6 +849,7 @@ namespace FanLights
             showWait = ThreadPool.RegisterWaitForSingleObject(showSignal,
                 delegate { Post(ShowWindow); }, null, Timeout.Infinite, false);
             RestartSchedule();
+            LookForLights();
         }
 
         // ---- window and tray
@@ -782,6 +896,7 @@ namespace FanLights
             Show();
             WindowState = FormWindowState.Normal;
             Activate();
+            LookForLights();
         }
 
         private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
@@ -793,6 +908,18 @@ namespace FanLights
         {
             try { BeginInvoke(action); }
             catch (InvalidOperationException) { } // window is closing
+        }
+
+        /// <summary>Shows which lights a click will switch. Only reads.</summary>
+        private void LookForLights()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string text;
+                try { text = Backend.Find().Description; }
+                catch (Exception ex) { text = ex.Message.Replace("\r\n\r\n", " "); }
+                Post(delegate { devices.Text = text; });
+            });
         }
 
         // ---- keeping OFF applied
@@ -812,7 +939,10 @@ namespace FanLights
         private void ScheduleNext()
         {
             timer.Stop();
-            timer.Interval = Gaps[Math.Min(step, Gaps.Length - 1)] * 1000;
+            int gap = Gaps[Math.Min(step, Gaps.Length - 1)];
+            // OpenRGB may be started later than this app, so look for it more often until it is there.
+            if (error != null && !Backend.IsDirect) gap = Math.Min(gap, 15);
+            timer.Interval = gap * 1000;
             step++;
             timer.Start();
         }
@@ -968,8 +1098,23 @@ namespace FanLights
 
             if (failure != null && byUser)
                 MessageBox.Show(failure, "Fan Lights", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            else if (failure != null && previous == null)
+            // OpenRGB gets about a minute to start before the user is bothered.
+            else if (failure != null && !toldFailure && (Backend.IsDirect || step >= Gaps.Length))
+            {
+                toldFailure = true;
                 tray.ShowBalloonTip(5000, "Fan Lights", "The lights may still be on. " + failure, ToolTipIcon.Warning);
+            }
+            if (failure == null)
+            {
+                toldFailure = false;
+                if (previous != null && !Backend.IsDirect)
+                {
+                    // OpenRGB just appeared and may still be finding devices or loading a profile.
+                    step = 0;
+                    ScheduleNext();
+                }
+            }
+            if (!Backend.IsDirect) LookForLights();
         }
 
         private void Warn(string text)
@@ -1086,12 +1231,8 @@ namespace FanLights
                 switch (command)
                 {
                     case "--info":
-                        ControllerInfo info = null;
-                        Controller.Use(delegate(Controller c) { info = c.QueryInfo(); });
-                        Print("INFO product=\"" + info.Product + "\" flags=0x" + info.Flags.ToString("X2")
-                            + " canSave=" + ((info.Flags & Protocol.FlagSave) != 0)
-                            + " lampArray=" + ((info.Flags & Protocol.FlagLampArray) != 0) + " attempts=" + info.Attempts);
-                        Print("INFO raw " + Text.Hex(info.Raw));
+                        foreach (string line in Backend.Find().Details().Split(new string[] { "\r\n" }, StringSplitOptions.None))
+                            Print(line);
                         return 0;
 
                     case "--on":
