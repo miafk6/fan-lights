@@ -1,0 +1,9 @@
+# Build output
+*.exe
+*.pdb
+
+# Local logs, state and backups
+*.log
+log.txt
+state.txt
+*.reg
