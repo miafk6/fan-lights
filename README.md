@@ -54,7 +54,7 @@ For troubleshooting, `FanLights.exe --info` asks the controller for its name wit
 
 SignalRGB controls the same lights, so it would override ON and OFF. The app never forces it to close and never uninstalls it.
 
-**Note:** the startup and SignalRGB changes are made before the app looks for the lighting controller. On a PC without a supported controller they still happen, even though the lights cannot be switched. Check your controller first.
+The app looks for the lighting controller first. If your PC does not have a supported one, a click shows an error and none of the startup, SignalRGB or lighting changes are made. Only a log file is written.
 
 Other lighting programs, such as GIGABYTE Control Center, are left alone and may turn the lights back on.
 

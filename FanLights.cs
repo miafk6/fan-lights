@@ -145,6 +145,12 @@ namespace FanLights
             }
         }
 
+        /// <summary>Throws if this PC does not have the controller. Sends nothing.</summary>
+        public static void CheckPresent()
+        {
+            Use(delegate { });
+        }
+
         /// <summary>
         /// Another lighting program can overwrite the answer between our two calls, so a bad
         /// answer is asked for again. Nothing is sent to the lights until one is valid.
@@ -607,6 +613,7 @@ namespace FanLights
         {
             if (SignalRgb.IsRunning())
                 throw new InvalidOperationException("SignalRGB is running. Close it first, or use the Fan Lights window.");
+            Controller.CheckPresent();
             Store.Save(on);
             Send(on);
         }
@@ -619,12 +626,15 @@ namespace FanLights
         }
 
         /// <summary>
-        /// Everything a click needs before the lights can be switched. Throws if the choice cannot be
-        /// saved, because it would then not last. Returns lesser problems, or null.
+        /// Everything a click needs before the lights can be switched. Changes nothing and throws if
+        /// this PC has no supported controller. Also throws if the choice cannot be saved, because it
+        /// would then not last. Returns lesser problems, or null.
         /// </summary>
         public static string Prepare(bool on)
         {
-            Store.Save(on);
+            Controller.CheckPresent();
+            try { Store.Save(on); }
+            catch (Exception ex) { throw new IOException("The choice could not be saved: " + ex.Message, ex); }
             List<string> problems = new List<string>();
             if (!on) Try(problems, "Fan Lights could not be set to start with Windows", delegate { StartupSetting.Enabled = true; });
             Try(problems, "SignalRGB could not be stopped from starting with Windows", SignalRgb.DisableAutostart);
@@ -862,7 +872,7 @@ namespace FanLights
             {
                 string failure = null, problems = null;
                 try { problems = Lights.Prepare(on); }
-                catch (Exception ex) { failure = "The choice could not be saved: " + ex.Message; }
+                catch (Exception ex) { failure = ex.Message; }
                 Post(delegate
                 {
                     if (failure != null) { Finished(true, failure); return; }
