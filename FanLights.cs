@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -390,8 +391,61 @@ namespace FanLights
         [DllImport("rstrtmgr.dll")]
         public static extern int RmEndSession(uint session);
 
+        // ---- window
+
+        public const int DpiChanged = 0x02E0, SettingChange = 0x001A, SysColorChange = 0x0015;
+        public const int DwmDarkMode = 20, DwmCorners = 33, DwmCaptionColor = 35;
+        private const int GetClientAreaAnimation = 0x1042;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct Rect
+        {
+            public int Left, Top, Right, Bottom;
+        }
+
         [DllImport("user32.dll")]
-        public static extern bool SetProcessDPIAware();
+        public static extern bool DestroyIcon(IntPtr icon);
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern bool AdjustWindowRectExForDpi(ref Rect r, int style, bool menu, int exStyle, uint dpi);
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr window, int index);
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+        [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
+        private static extern bool SystemParametersInfo(int action, int param, out int value, int flags);
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+        public static int DpiOf(IntPtr window)
+        {
+            try { return (int)GetDpiForWindow(window); }
+            catch (EntryPointNotFoundException) { return 96; } // before Windows 10 1607
+        }
+
+        /// <summary>Sizes the inside of a window; Windows Forms would use the frame size of the main screen.</summary>
+        public static void SetClientSize(IntPtr window, int width, int height, int dpi)
+        {
+            Rect r = new Rect();
+            r.Right = width;
+            r.Bottom = height;
+            try { AdjustWindowRectExForDpi(ref r, GetWindowLong(window, -16), false, GetWindowLong(window, -20), (uint)dpi); }
+            catch (EntryPointNotFoundException) { r.Right += 16; r.Bottom += 39; }
+            SetWindowPos(window, IntPtr.Zero, 0, 0, r.Right - r.Left, r.Bottom - r.Top, 0x16); // only the size
+        }
+
+        /// <summary>Attributes unknown to an older Windows are ignored.</summary>
+        public static void SetWindowAttribute(IntPtr window, int attribute, int value)
+        {
+            DwmSetWindowAttribute(window, attribute, ref value, 4);
+        }
+
+        public static bool AnimationsEnabled()
+        {
+            int on;
+            return !SystemParametersInfo(GetClientAreaAnimation, 0, out on, 0) || on != 0;
+        }
     }
 
     // ------------------------------------------------------ state, log, startup
@@ -658,6 +712,333 @@ namespace FanLights
         }
     }
 
+    // ------------------------------------------------------------------ look
+
+    /// <summary>Colours of the window. Follows the Windows app mode and high contrast.</summary>
+    internal sealed class Theme
+    {
+        private const string PersonalizeKey = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+
+        public bool IsDark;
+        public Color Back, Card, Line, Text, Muted, Accent, Idle, Danger, Button, ButtonText;
+
+        public static Theme Current()
+        {
+            if (SystemInformation.HighContrast)
+                return new Theme
+                {
+                    IsDark = SystemColors.Window.GetBrightness() < 0.5f,
+                    Back = SystemColors.Window, Card = SystemColors.Window, Line = SystemColors.WindowText,
+                    Text = SystemColors.WindowText, Muted = SystemColors.WindowText, Accent = SystemColors.Highlight,
+                    Idle = SystemColors.GrayText, Danger = SystemColors.WindowText,
+                    Button = SystemColors.Highlight, ButtonText = SystemColors.HighlightText
+                };
+            if (ReadFlag("AppsUseLightTheme"))
+                return new Theme
+                {
+                    Back = Rgb(0xF5F6F8), Card = Rgb(0xFFFFFF), Line = Rgb(0xDDE1E7), Text = Rgb(0x16181D),
+                    Muted = Rgb(0x5B6472), Accent = Rgb(0xFFB020), Idle = Rgb(0xA3ABB8), Danger = Rgb(0xC0342B),
+                    Button = Rgb(0x16181D), ButtonText = Rgb(0xFFFFFF)
+                };
+            return new Theme
+            {
+                IsDark = true,
+                Back = Rgb(0x14161A), Card = Rgb(0x1E2127), Line = Rgb(0x2E333C), Text = Rgb(0xF2F4F7),
+                Muted = Rgb(0x9AA3AF), Accent = Rgb(0xFFB020), Idle = Rgb(0x5A6371), Danger = Rgb(0xFF7B72),
+                Button = Rgb(0xF2F4F7), ButtonText = Rgb(0x14161A)
+            };
+        }
+
+        /// <summary>The taskbar has its own light or dark setting.</summary>
+        public static bool TaskbarIsLight()
+        {
+            return ReadFlag("SystemUsesLightTheme");
+        }
+
+        public static Color Mix(Color from, Color to, float amount)
+        {
+            return Color.FromArgb(Mix(from.A, to.A, amount), Mix(from.R, to.R, amount),
+                Mix(from.G, to.G, amount), Mix(from.B, to.B, amount));
+        }
+
+        private static int Mix(int from, int to, float amount)
+        {
+            return (int)Math.Round(from + (to - from) * amount);
+        }
+
+        private static bool ReadFlag(string name)
+        {
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(PersonalizeKey))
+            {
+                object value = k == null ? null : k.GetValue(name);
+                return !(value is int) || (int)value != 0; // Windows treats a missing value as light
+            }
+        }
+
+        public static Color Rgb(int value)
+        {
+            return Color.FromArgb(255, Color.FromArgb(value));
+        }
+    }
+
+    /// <summary>The fan symbol, used in the window, in the tray and for the program icon.</summary>
+    internal static class FanArt
+    {
+        private const int Blades = 5;
+
+        public static void Draw(Graphics g, float centerX, float centerY, float radius, Color color)
+        {
+            GraphicsState before = g.Save();
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TranslateTransform(centerX, centerY);
+            g.ScaleTransform(radius, radius);
+            using (Brush fill = new SolidBrush(color))
+            using (GraphicsPath blade = new GraphicsPath())
+            {
+                blade.AddBezier(Polar(0.30f, -14), Polar(0.55f, -34), Polar(0.85f, -22), Polar(1f, -4));
+                blade.AddArc(-1f, -1f, 2f, 2f, -4, 38);
+                blade.AddBezier(Polar(1f, 34), Polar(0.78f, 26), Polar(0.52f, 22), Polar(0.30f, 40));
+                blade.CloseFigure();
+                for (int i = 0; i < Blades; i++)
+                {
+                    g.FillPath(fill, blade);
+                    g.RotateTransform(360f / Blades);
+                }
+                g.FillEllipse(fill, -0.2f, -0.2f, 0.4f, 0.4f);
+            }
+            g.Restore(before);
+        }
+
+        /// <summary>Off differs from on by a line through it, not only by colour.</summary>
+        public static Icon TrayIcon(bool on, bool lightTaskbar)
+        {
+            int size = SystemInformation.SmallIconSize.Width;
+            Color color = on
+                ? Theme.Rgb(lightTaskbar ? 0xA86200 : 0xFFB020)
+                : Theme.Rgb(lightTaskbar ? 0x4A5260 : 0xC3CAD4);
+            using (Bitmap b = new Bitmap(size, size))
+            {
+                using (Graphics g = Graphics.FromImage(b))
+                {
+                    Draw(g, size / 2f, size / 2f, size / 2f - 0.5f, color);
+                    if (!on)
+                    {
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        float edge = size * 0.08f, thick = size / 10f;
+                        g.CompositingMode = CompositingMode.SourceCopy; // cut a gap beside the line
+                        using (Pen gap = new Pen(Color.Transparent, thick * 2.4f))
+                            g.DrawLine(gap, edge, edge, size - edge, size - edge);
+                        g.CompositingMode = CompositingMode.SourceOver;
+                        using (Pen line = new Pen(color, thick))
+                            g.DrawLine(line, edge, edge, size - edge, size - edge);
+                    }
+                }
+                IntPtr handle = b.GetHicon();
+                try
+                {
+                    using (Icon shared = Icon.FromHandle(handle))
+                        return (Icon)shared.Clone();
+                }
+                finally
+                {
+                    Native.DestroyIcon(handle);
+                }
+            }
+        }
+
+        private static PointF Polar(float radius, float degrees)
+        {
+            double angle = degrees * Math.PI / 180;
+            return new PointF((float)(radius * Math.Cos(angle)), (float)(radius * Math.Sin(angle)));
+        }
+    }
+
+    internal static class Shapes
+    {
+        public static GraphicsPath Rounded(RectangleF r, float radius)
+        {
+            float d = radius * 2;
+            GraphicsPath p = new GraphicsPath();
+            p.AddArc(r.Left, r.Top, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Top, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+
+    /// <summary>A real Button, so keyboard and screen readers work as usual; only the painting is ours.</summary>
+    internal sealed class ActionButton : Button
+    {
+        public Theme Look;
+        public float Dpi = 96;
+        private bool hover, pressed;
+
+        public ActionButton()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { pressed = e.Button == MouseButtons.Left; Invalidate(); base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { pressed = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Space) { pressed = true; Invalidate(); } base.OnKeyDown(e); }
+        protected override void OnKeyUp(KeyEventArgs e) { pressed = false; Invalidate(); base.OnKeyUp(e); }
+        protected override void OnLostFocus(EventArgs e) { pressed = false; Invalidate(); base.OnLostFocus(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Look.Back);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float unit = Dpi / 96, ring = 4 * unit; // room around the button for the focus ring
+            Color fill = Look.Button, text = Look.ButtonText;
+            if (!Enabled) { fill = Look.Card; text = Look.Muted; }
+            else if (pressed) fill = Theme.Mix(fill, Look.Back, 0.24f);
+            else if (hover) fill = Theme.Mix(fill, Look.Back, 0.12f);
+
+            RectangleF body = new RectangleF(ring, ring, Width - 2 * ring, Height - 2 * ring);
+            using (GraphicsPath p = Shapes.Rounded(body, 8 * unit))
+            {
+                using (Brush b = new SolidBrush(fill)) g.FillPath(b, p);
+                if (!Enabled)
+                    using (Pen line = new Pen(Look.Line, unit)) g.DrawPath(line, p);
+            }
+            if (Focused && ShowFocusCues)
+            {
+                RectangleF outer = new RectangleF(unit, unit, Width - 2 * unit, Height - 2 * unit);
+                using (GraphicsPath p = Shapes.Rounded(outer, 11 * unit))
+                using (Pen line = new Pen(Look.Text, 2 * unit)) g.DrawPath(line, p);
+            }
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, text,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    /// <summary>The big fan. Amount is 0 for off and 1 for on; values between are used while fading.</summary>
+    internal sealed class FanPicture : Control
+    {
+        public Theme Look;
+        public float Dpi = 96;
+        public float Amount;
+
+        public FanPicture()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer, true);
+            SetStyle(ControlStyles.Selectable, false);
+            TabStop = false;
+            AccessibleRole = AccessibleRole.Graphic;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Look.Back);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float unit = Dpi / 96, x = Width / 2f, y = Height / 2f, radius = 68 * unit;
+
+            if (Amount > 0)
+                using (GraphicsPath halo = new GraphicsPath())
+                {
+                    float outer = 100 * unit;
+                    halo.AddEllipse(x - outer, y - outer, 2 * outer, 2 * outer);
+                    using (PathGradientBrush glow = new PathGradientBrush(halo))
+                    {
+                        Color accent = Look.Accent;
+                        ColorBlend blend = new ColorBlend();
+                        // From the edge to the middle; strongest just outside the ring.
+                        blend.Positions = new float[] { 0f, 0.14f, 0.32f, 1f };
+                        blend.Colors = new Color[] { Color.FromArgb(0, accent), Color.FromArgb((int)(22 * Amount), accent),
+                            Color.FromArgb((int)(80 * Amount), accent), Color.FromArgb((int)(80 * Amount), accent) };
+                        glow.InterpolationColors = blend;
+                        g.FillPath(glow, halo);
+                    }
+                }
+
+            using (Brush card = new SolidBrush(Look.Card))
+                g.FillEllipse(card, x - radius, y - radius, 2 * radius, 2 * radius);
+            using (Pen ring = new Pen(Theme.Mix(Look.Line, Look.Accent, Amount), 4 * unit))
+                g.DrawEllipse(ring, x - radius, y - radius, 2 * radius, 2 * radius);
+            FanArt.Draw(g, x, y, 48 * unit, Theme.Mix(Look.Idle, Look.Accent, Amount));
+        }
+    }
+
+    /// <summary>A rounded box with a message that needs attention.</summary>
+    internal sealed class NoticePanel : Panel
+    {
+        public Theme Look;
+        public float Dpi = 96;
+        public Color Mark;
+
+        public NoticePanel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Look.Back);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float unit = Dpi / 96;
+            using (GraphicsPath p = Shapes.Rounded(new RectangleF(unit / 2, unit / 2, Width - unit, Height - unit), 8 * unit))
+            {
+                using (Brush b = new SolidBrush(Look.Card)) g.FillPath(b, p);
+                using (Pen line = new Pen(Look.Line, unit)) g.DrawPath(line, p);
+            }
+            using (GraphicsPath p = Shapes.Rounded(new RectangleF(8 * unit, 12 * unit, 3 * unit, Height - 24 * unit), 1.5f * unit))
+            using (Brush b = new SolidBrush(Mark)) g.FillPath(b, p);
+        }
+    }
+
+    /// <summary>Tray menu in the colours of the window.</summary>
+    internal sealed class MenuLook : ToolStripProfessionalRenderer
+    {
+        private readonly Theme look;
+
+        public MenuLook(Theme look)
+        {
+            this.look = look;
+            RoundedEdges = false;
+        }
+
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+        {
+            using (Brush b = new SolidBrush(look.Card)) e.Graphics.FillRectangle(b, e.AffectedBounds);
+        }
+
+        protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            using (Pen p = new Pen(look.Line)) e.Graphics.DrawRectangle(p, 0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
+        }
+
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            if (!e.Item.Selected || !e.Item.Enabled) return;
+            using (Brush b = new SolidBrush(Theme.Mix(look.Card, look.Text, 0.12f)))
+                e.Graphics.FillRectangle(b, 4, 1, e.Item.Width - 8, e.Item.Height - 2);
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            using (Pen p = new Pen(look.Line)) e.Graphics.DrawLine(p, 8, e.Item.Height / 2, e.Item.Width - 8, e.Item.Height / 2);
+        }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            Color color = e.Item.Enabled ? look.Text : Theme.Mix(look.Card, look.Muted, 0.6f);
+            TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, color, e.TextFormat);
+        }
+    }
+
     // --------------------------------------------------------------------- UI
 
     internal sealed class MainForm : Form
@@ -665,23 +1046,32 @@ namespace FanLights
         // Seconds between tries after start or resume: 0, 5, 15, 30, 60, then every 60.
         private static readonly int[] Gaps = { 5, 10, 15, 30, 60 };
         private const int AskUserAfterSeconds = 15;
+        private const int FadeMs = 150;
 
-        private readonly Button toggle = new Button();
-        private readonly Label message = new Label();
+        private readonly FanPicture fan = new FanPicture();
+        private readonly Label status = new Label();
+        private readonly Label detail = new Label();
+        private readonly NoticePanel notice = new NoticePanel();
+        private readonly Label noticeText = new Label();
+        private readonly ActionButton action = new ActionButton();
+        private readonly Label footerLeft = new Label();
+        private readonly Label footerRight = new Label();
+
         private readonly NotifyIcon tray = new NotifyIcon();
-        private readonly MenuItem onItem;
-        private readonly MenuItem offItem;
-        private readonly Icon onIcon = MakeIcon(Color.Gold);
-        private readonly Icon offIcon = MakeIcon(Color.DimGray);
+        private readonly ContextMenuStrip menu = new ContextMenuStrip();
+        private readonly ToolStripMenuItem onItem;
+        private readonly ToolStripMenuItem offItem;
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         private readonly System.Windows.Forms.Timer waitTimer = new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer fadeTimer = new System.Windows.Forms.Timer();
         private readonly RegisteredWaitHandle showWait;
 
         private int step;
         private bool busy;         // a worker is using the controller or the settings
+        private bool userBusy;     // ... because of a click, so it is shown
         private bool resend;
         private bool wantsOff;
-        private bool offConfirmed;
+        private bool confirmed;    // the current choice was sent without an error since the app started
         private bool conflict;     // OFF is wanted, but SignalRGB is running
         private bool chosenOn;     // the last choice clicked
         private bool failedOn;     // which choice the current error is about
@@ -691,42 +1081,71 @@ namespace FanLights
         private DateTime waitStart;
         private int goneChecks;
         private string error;
+        private string warning;    // a lesser problem with the last click
+        private bool? connected;   // null = not checked yet
+        private bool looking;
+        private bool toldWindowError;
+        private bool? clicked;     // a click made while OFF was being repeated in the background
         private bool canShow;
         private bool exiting;
+
+        private Theme look = Theme.Current();
+        private int dpi = 96;
+        private Color dotColor;
+        private float fadeFrom, fadeTo, fade = 1;
+        private Stopwatch fadeClock;
+        private int trayKey = -1;
 
         public MainForm(bool hidden, EventWaitHandle showSignal)
         {
             canShow = !hidden;
+            Application.ThreadException += OnWindowError;
 
             Text = "Fan Lights";
-            AutoScaleDimensions = new SizeF(96F, 96F);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(340, 230);
+            AutoScaleMode = AutoScaleMode.None; // sizes are set in Arrange for the DPI of the screen
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
-            StartPosition = FormStartPosition.CenterScreen;
-            Font = new Font("Segoe UI", 9F);
+            StartPosition = FormStartPosition.Manual;
+            DoubleBuffered = true;
+            using (Stream s = typeof(MainForm).Assembly.GetManifestResourceStream("app.ico"))
+                if (s != null) Icon = new Icon(s);
 
-            toggle.SetBounds(20, 20, 300, 120);
-            toggle.Font = new Font("Segoe UI", 16F, FontStyle.Bold);
-            toggle.FlatStyle = FlatStyle.Flat;
-            toggle.Click += delegate { Choose(NextChoice()); };
-            message.SetBounds(20, 148, 300, 74);
-            message.TextAlign = ContentAlignment.TopCenter;
-            Controls.Add(toggle);
-            Controls.Add(message);
+            foreach (Label l in new Label[] { status, detail, noticeText, footerLeft, footerRight })
+            {
+                l.UseMnemonic = false;
+                l.AutoEllipsis = true;
+            }
+            status.TextAlign = ContentAlignment.MiddleCenter;
+            detail.TextAlign = ContentAlignment.TopCenter;
+            noticeText.TextAlign = ContentAlignment.MiddleLeft;
+            footerLeft.TextAlign = ContentAlignment.MiddleLeft;
+            footerRight.TextAlign = ContentAlignment.MiddleRight;
+            action.Click += delegate { Act(); };
+            notice.Controls.Add(noticeText);
+            Controls.AddRange(new Control[] { action, fan, status, detail, notice, footerLeft, footerRight });
 
-            onItem = new MenuItem("Turn on", delegate { Choose(true); });
-            offItem = new MenuItem("Turn off", delegate { Choose(false); });
-            MenuItem open = new MenuItem("Open", delegate { ShowWindow(); });
-            open.DefaultItem = true;
-            tray.ContextMenu = new ContextMenu(new MenuItem[] {
-                onItem, offItem, new MenuItem("-"), open, new MenuItem("Exit", delegate { ExitApp(); }) });
+            onItem = new ToolStripMenuItem("Turn lights on", null, delegate { Choose(true); });
+            offItem = new ToolStripMenuItem("Turn lights off", null, delegate { Choose(false); });
+            ToolStripMenuItem open = new ToolStripMenuItem("Open Fan Lights", null, delegate { ShowWindow(); });
+            open.Font = new Font(open.Font, FontStyle.Bold);
+            menu.ShowImageMargin = false;
+            menu.Items.AddRange(new ToolStripItem[] {
+                open, new ToolStripSeparator(), onItem, offItem, new ToolStripSeparator(),
+                new ToolStripMenuItem("Exit", null, delegate { ExitApp(); }) });
+            menu.HandleCreated += delegate { Native.SetWindowAttribute(menu.Handle, Native.DwmCorners, 3); };
+            tray.ContextMenuStrip = menu;
             tray.DoubleClick += delegate { ShowWindow(); };
 
             IntPtr created = Handle; // needed for BeginInvoke while the window is still hidden
+            fadeTimer.Interval = 15;
+            fadeTimer.Tick += delegate { FadeStep(); };
             ReadState();
-            RefreshView();
+            Rectangle screen = Screen.PrimaryScreen.WorkingArea;
+            Location = screen.Location;
+            dpi = Native.DpiOf(Handle);
+            Arrange();
+            Location = new Point(screen.Left + (screen.Width - Width) / 2, screen.Top + Math.Max(0, (screen.Height - Height) / 2));
+            ApplyTheme();
             tray.Visible = true;
 
             timer.Tick += delegate { NextTry(); };
@@ -736,6 +1155,7 @@ namespace FanLights
             showWait = ThreadPool.RegisterWaitForSingleObject(showSignal,
                 delegate { Post(ShowWindow); }, null, Timeout.Infinite, false);
             RestartSchedule();
+            LookForController();
         }
 
         // ---- window and tray
@@ -759,11 +1179,43 @@ namespace FanLights
         {
             timer.Stop();
             waitTimer.Stop();
+            fadeTimer.Stop();
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             showWait.Unregister(null);
             tray.Visible = false;
             tray.Dispose();
             base.OnFormClosed(e);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            switch (m.Msg)
+            {
+                case Native.DpiChanged:
+                    dpi = (int)(m.WParam.ToInt64() & 0xFFFF);
+                    Native.Rect r = (Native.Rect)Marshal.PtrToStructure(m.LParam, typeof(Native.Rect));
+                    Location = new Point(r.Left, r.Top);
+                    Arrange();
+                    Invalidate(true);
+                    break;
+                case Native.SettingChange: // also sent when the light or dark mode changes
+                case Native.SysColorChange:
+                    if (IsHandleCreated) Post(ApplyTheme);
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// An error in the window must not show a .NET error box or stop the app from keeping the
+        /// lights off. It goes to the log, and the user is told once.
+        /// </summary>
+        private void OnWindowError(object sender, ThreadExceptionEventArgs e)
+        {
+            Store.Log("ERROR in the window: " + e.Exception);
+            if (toldWindowError) return;
+            toldWindowError = true;
+            tray.ShowBalloonTip(5000, "Fan Lights", "The window has a problem. Exit and reopen Fan Lights if it looks wrong.", ToolTipIcon.Warning);
         }
 
         private void ExitApp()
@@ -782,6 +1234,7 @@ namespace FanLights
             Show();
             WindowState = FormWindowState.Normal;
             Activate();
+            LookForController();
         }
 
         private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
@@ -789,10 +1242,24 @@ namespace FanLights
             if (e.Mode == PowerModes.Resume) Post(RestartSchedule);
         }
 
-        private void Post(Action action)
+        private void Post(Action work)
         {
-            try { BeginInvoke(action); }
+            try { BeginInvoke(work); }
             catch (InvalidOperationException) { } // window is closing
+        }
+
+        /// <summary>For the footer only: opens the controller and closes it again, sends nothing.</summary>
+        private void LookForController()
+        {
+            if (looking) return;
+            looking = true;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool found = true;
+                try { Controller.CheckPresent(); }
+                catch (Exception) { found = false; }
+                Post(delegate { looking = false; connected = found; RefreshView(); });
+            });
         }
 
         // ---- keeping OFF applied
@@ -822,7 +1289,7 @@ namespace FanLights
             try
             {
                 bool off = Store.WantsOff();
-                if (off != wantsOff) { offConfirmed = false; error = null; }
+                if (off != wantsOff) { confirmed = false; error = null; }
                 wantsOff = off;
             }
             catch (Exception ex)
@@ -848,12 +1315,18 @@ namespace FanLights
             bool before = conflict;
             conflict = wantsOff && SignalRgb.IsRunning();
             if (!conflict) return;
-            offConfirmed = false;
+            confirmed = false;
             if (!before)
                 tray.ShowBalloonTip(5000, "Fan Lights", "SignalRGB is running and may turn the lights on.", ToolTipIcon.Info);
         }
 
         // ---- user choices
+
+        private void Act()
+        {
+            if (connected == false && error == null) LookForController();
+            else Choose(NextChoice());
+        }
 
         private bool NextChoice()
         {
@@ -863,10 +1336,17 @@ namespace FanLights
 
         private void Choose(bool on)
         {
+            if (busy && !userBusy)
+            {
+                clicked = on;
+                RefreshView();
+                return;
+            }
             if (busy || closing || (waiting && on == chosenOn)) return;
             StopWaiting();
             chosenOn = on;
-            busy = true;
+            busy = userBusy = true;
+            warning = null;
             RefreshView();
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -876,14 +1356,14 @@ namespace FanLights
                 Post(delegate
                 {
                     if (failure != null) { Finished(true, failure); return; }
-                    busy = false;
+                    busy = userBusy = false;
                     wantsOff = !on;
-                    offConfirmed = false;
+                    confirmed = false;
                     conflict = false;
                     error = null;
+                    if (problems != null) Warn(problems);
                     if (SignalRgb.IsRunning()) WaitForSignalRgb();
                     else SendChoice();
-                    if (problems != null) Warn(problems);
                 });
             });
         }
@@ -932,15 +1412,16 @@ namespace FanLights
             goneChecks = 0;
             if (askedUser || (DateTime.UtcNow - waitStart).TotalSeconds < AskUserAfterSeconds) return;
             askedUser = true;
+            Store.Log("WARNING: SignalRGB is still running; asked the user to quit it.");
             RefreshView();
-            Warn("SignalRGB is still running. Please right-click its icon near the clock and quit it.\r\n\r\n"
-                + "The lights will turn " + (chosenOn ? "on" : "off") + " as soon as it has closed.");
+            if (!Visible) ShowWindow(); // the message is in the window
         }
 
         /// <summary>Does the work off the UI thread, then shows the real result.</summary>
         private void Run(bool byUser, Action work)
         {
             busy = true;
+            userBusy = byUser;
             if (byUser) RefreshView();
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -954,97 +1435,247 @@ namespace FanLights
         private void Finished(bool byUser, string failure)
         {
             string previous = error;
-            busy = false;
+            busy = userBusy = false;
             error = null;
             ReadState();
             CheckConflict();
             if (failure != null) { error = failure; failedOn = byUser && chosenOn; }
-            offConfirmed = wantsOff && failure == null && !conflict;
+            bool about = byUser ? wantsOff != chosenOn : wantsOff; // the result is about the current choice
+            confirmed = failure == null && !conflict && (about || confirmed);
             RefreshView();
 
             if (failure != null && failure != previous) Store.Log("ERROR: " + failure);
             if (failure == null && previous != null) Store.Log("Controller is working again.");
-            if (resend) { resend = false; Reapply(); }
+            if (clicked != null)
+            {
+                bool on = clicked.Value;
+                clicked = null;
+                resend = false;
+                Choose(on);
+            }
+            else if (resend) { resend = false; Reapply(); }
 
             if (failure != null && byUser)
-                MessageBox.Show(failure, "Fan Lights", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            {
+                if (!Visible) ShowWindow(); // the message is in the window
+            }
             else if (failure != null && previous == null)
-                tray.ShowBalloonTip(5000, "Fan Lights", "The lights may still be on. " + failure, ToolTipIcon.Warning);
+                tray.ShowBalloonTip(5000, "Fan Lights", "The lights may still be on. " + Plain(failure), ToolTipIcon.Warning);
+            LookForController();
         }
 
         private void Warn(string text)
         {
             Store.Log("WARNING: " + text.Replace("\r\n", " "));
-            MessageBox.Show(text, "Fan Lights", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            warning = text;
+            if (!Visible) ShowWindow();
+        }
+
+        /// <summary>Technical messages in plain words. The original is in the log.</summary>
+        private static string Plain(string failure)
+        {
+            if (failure.StartsWith("Unexpected answer"))
+                return "The lighting controller gave an unclear answer. Another lighting program may be using it. Close that program and try again.";
+            if (failure.StartsWith("Sending ") || failure.StartsWith("The lighting controller did not answer"))
+                return "The lighting controller stopped responding. Try again. If it keeps happening, restart the PC.";
+            if (failure.StartsWith("The Gigabyte lighting controller"))
+                return "The lighting controller was not found, or another program is blocking it.";
+            return failure;
         }
 
         // ---- display
 
         private void RefreshView()
         {
-            string title, text;
+            string title, text, button, box = warning;
+            Color mark = look.Accent;
+            bool lit = false, enabled = true;
+            bool startsWithWindows = StartupSetting.Enabled;
+            detail.ForeColor = look.Muted;
+
             if (waiting)
             {
-                title = "Waiting for SignalRGB to close";
-                text = askedUser
-                    ? "Please right-click the SignalRGB icon near the clock and quit it. The lights turn " + (chosenOn ? "on" : "off") + " after that."
-                    : "SignalRGB controls the same lights, so it has to close first.";
+                title = "Waiting for SignalRGB";
+                text = "It controls the same lights, so it has to close first.";
+                button = "Waiting...";
+                enabled = false;
+                if (askedUser)
+                    box = "SignalRGB is still open. Right-click its icon near the clock and quit it. Your lights turn "
+                        + (chosenOn ? "on" : "off") + " as soon as it has closed.";
+            }
+            else if (userBusy || clicked != null)
+            {
+                title = button = (clicked ?? chosenOn) ? "Turning on..." : "Turning off...";
+                text = "This takes a moment.";
+                enabled = false;
             }
             else if (error != null)
             {
-                title = (failedOn ? "ON" : "OFF") + " failed - retry";
-                text = error;
+                title = failedOn ? "Lights did not turn on" : "Lights did not turn off";
+                text = failedOn ? "They may still be off." : "They may still be on.";
+                button = "Try again";
+                box = Plain(error);
+                mark = look.Danger;
+            }
+            else if (connected == false)
+            {
+                title = "No supported lights found";
+                text = "This app needs a Gigabyte lighting controller that this PC does not seem to have.";
+                button = "Check again";
+                enabled = !looking;
             }
             else if (conflict)
             {
                 title = "SignalRGB is running";
-                text = "It may turn the lights on. Click to close it and turn the lights off.";
-            }
-            else if (wantsOff)
-            {
-                title = offConfirmed ? "Lights are OFF" : "Turning OFF...";
-                text = "Click to turn the lights on. They stay off until you do.";
+                text = "It may turn your lights on. Turn them off to close it.";
+                button = "Turn lights off";
             }
             else if (!Store.HasChoice())
             {
-                title = "Turn lights OFF"; // nothing chosen yet, and the app cannot see the lights
-                text = "Click to turn the lights off and keep them off.";
+                title = "Ready";
+                text = "Turn your fan and cooler lights off, and they stay off until you turn them on.";
+                button = "Turn lights off";
+            }
+            else if (wantsOff)
+            {
+                title = confirmed ? "Lights are off" : "Turning off...";
+                text = !confirmed ? "This takes a moment."
+                    : startsWithWindows ? "They stay off after a restart until you turn them on."
+                    : "They stay off while Fan Lights is running.";
+                button = "Turn lights on";
+                enabled = confirmed;
             }
             else
             {
-                title = "Lights are ON";
-                text = "Click to turn the lights off.";
+                // After a restart nothing has been sent yet, and the app cannot see the lights.
+                title = confirmed ? "Lights are on" : "Lights are set to on";
+                text = confirmed ? "They change colour slowly." : "This is your last choice.";
+                button = "Turn lights off";
+                lit = confirmed;
             }
 
-            bool dark = wantsOff && offConfirmed;
-            toggle.Text = busy && !dark ? "Please wait..." : title;
-            toggle.Enabled = !waiting && (!busy || dark);
-            toggle.BackColor = dark ? Color.FromArgb(60, 60, 60) : Color.Gold;
-            toggle.ForeColor = dark ? Color.White : Color.Black;
-            onItem.Enabled = !busy && !closing;
-            offItem.Enabled = !busy && !closing;
+            bool changed = status.Text != title;
+            status.Text = title;
+            detail.Text = text;
+            action.Text = button;
+            bool hadFocus = action.Focused;
+            action.Enabled = enabled;
+            if (enabled && (hadFocus || ActiveControl == null)) ActiveControl = action;
+            fan.AccessibleName = lit ? "Fan, lit" : "Fan, not lit";
+            noticeText.Text = box ?? "";
+            notice.Mark = mark;
+            if (notice.Visible != (box != null)) { notice.Visible = box != null; Arrange(); }
+            notice.Invalidate();
 
-            message.Text = text;
-            message.ForeColor = error != null && !waiting ? Color.Firebrick : SystemColors.ControlText;
-            Icon = tray.Icon = dark ? offIcon : onIcon;
-            tray.Text = "Fan Lights - " + title;
+            footerLeft.Text = connected == null ? "Looking for controller" : connected.Value ? "Gigabyte controller connected" : "No controller";
+            dotColor = connected == true ? look.Text : look.Idle;
+            footerRight.Text = startsWithWindows ? "Starts with Windows" : "Not in startup";
+            onItem.Enabled = offItem.Enabled = !userBusy && clicked == null && !closing;
+
+            StartFade(lit ? 1 : 0, changed);
+            SetTray(lit, title);
+            Invalidate();
         }
 
-        private static Icon MakeIcon(Color colour)
+        private void SetTray(bool lit, string title)
         {
-            using (Bitmap b = new Bitmap(32, 32))
+            tray.Text = "Fan Lights - " + title;
+            int key = (lit ? 1 : 0) + (Theme.TaskbarIsLight() ? 2 : 0) + 4 * SystemInformation.SmallIconSize.Width;
+            if (key == trayKey) return;
+            trayKey = key;
+            Icon old = tray.Icon;
+            tray.Icon = FanArt.TrayIcon(lit, Theme.TaskbarIsLight());
+            if (old != null) old.Dispose();
+        }
+
+        private void StartFade(float target, bool textChanged)
+        {
+            if (!textChanged && target == fadeTo) return;
+            fadeFrom = fan.Amount;
+            fadeTo = target;
+            if (Visible && Native.AnimationsEnabled())
             {
-                using (Graphics g = Graphics.FromImage(b))
-                using (Brush fill = new SolidBrush(colour))
-                using (Pen edge = new Pen(Color.Black, 2))
-                {
-                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                    g.FillEllipse(fill, 3, 3, 26, 26);
-                    g.DrawEllipse(edge, 3, 3, 26, 26);
-                    g.FillEllipse(Brushes.Black, 12, 12, 8, 8);
-                }
-                return Icon.FromHandle(b.GetHicon()); // two icons, kept for the life of the app
+                fade = 0;
+                fadeClock = Stopwatch.StartNew();
+                fadeTimer.Start();
             }
+            else
+            {
+                fade = 1;
+                fadeTimer.Stop();
+            }
+            ShowFade();
+        }
+
+        private void FadeStep()
+        {
+            fade = Math.Min(1, fadeClock.ElapsedMilliseconds / (float)FadeMs);
+            if (fade >= 1) fadeTimer.Stop();
+            ShowFade();
+        }
+
+        private void ShowFade()
+        {
+            fan.Amount = fadeFrom + (fadeTo - fadeFrom) * fade;
+            fan.Invalidate();
+            status.ForeColor = Theme.Mix(look.Back, look.Text, fade);
+            detail.ForeColor = Theme.Mix(look.Back, look.Muted, fade);
+        }
+
+        private void ApplyTheme()
+        {
+            look = Theme.Current();
+            BackColor = look.Back;
+            fan.Look = action.Look = notice.Look = look;
+            foreach (Label l in new Label[] { status, detail, footerLeft, footerRight }) l.BackColor = look.Back;
+            footerLeft.ForeColor = footerRight.ForeColor = look.Muted;
+            noticeText.BackColor = look.Card;
+            noticeText.ForeColor = look.Text;
+            menu.Renderer = new MenuLook(look);
+            Native.SetWindowAttribute(Handle, Native.DwmDarkMode, look.IsDark ? 1 : 0);
+            Native.SetWindowAttribute(Handle, Native.DwmCaptionColor, ColorTranslator.ToWin32(look.Back));
+            RefreshView();
+            ShowFade();
+            Invalidate(true);
+        }
+
+        private int S(int size)
+        {
+            return (int)Math.Round(size * dpi / 96.0);
+        }
+
+        /// <summary>Places everything for the DPI of the screen the window is on.</summary>
+        private void Arrange()
+        {
+            string plain = "Segoe UI", large = "Segoe UI Semibold";
+            using (Font test = new Font("Segoe UI Variable Text", 10))
+                if (test.Name == "Segoe UI Variable Text") { plain = test.Name; large = "Segoe UI Variable Display Semib"; }
+            // Not disposed here: a control keeps its old font when the new one is equal.
+            status.Font = new Font(large, S(28), GraphicsUnit.Pixel);
+            detail.Font = new Font(plain, S(14), GraphicsUnit.Pixel);
+            noticeText.Font = footerLeft.Font = footerRight.Font = new Font(plain, S(12), GraphicsUnit.Pixel);
+            action.Font = new Font("Segoe UI Semibold", S(15), GraphicsUnit.Pixel);
+            fan.Dpi = action.Dpi = notice.Dpi = dpi;
+
+            Native.SetClientSize(Handle, S(400), S(520), dpi);
+            int top = notice.Visible ? 8 : 40; // the picture moves up to make room for a message
+            fan.SetBounds(S(96), S(top), S(208), S(208));
+            status.SetBounds(S(16), S(top + 208), S(368), S(40));
+            detail.SetBounds(S(20), S(top + 252), S(360), S(44));
+            notice.SetBounds(S(24), S(308), S(352), S(80));
+            noticeText.SetBounds(S(20), S(8), S(320), S(64));
+            action.SetBounds(S(20), S(396), S(360), S(56));
+            footerLeft.SetBounds(S(40), S(480), S(200), S(24));
+            footerRight.SetBounds(S(240), S(480), S(136), S(24));
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Graphics g = e.Graphics;
+            using (Brush line = new SolidBrush(look.Line)) g.FillRectangle(line, S(24), S(468), S(352), Math.Max(1, S(1)));
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (Brush dot = new SolidBrush(dotColor)) g.FillEllipse(dot, S(26), S(488), S(8), S(8));
         }
     }
 
@@ -1069,7 +1700,7 @@ namespace FanLights
                     if (!hidden) show.Set(); // ask the running copy to open its window
                     return 0;
                 }
-                Native.SetProcessDPIAware();
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException); // see OnWindowError
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new MainForm(hidden, show));

@@ -2,6 +2,8 @@
 
 A small Windows app with one button that turns the RGB lights on your CPU cooler and case fans on or off.
 
+<img src="docs/off-dark.png" width="270" alt="Fan Lights window: lights are off"> <img src="docs/on-dark.png" width="270" alt="Fan Lights window: lights are on"> <img src="docs/on-light.png" width="270" alt="Fan Lights window in light mode">
+
 - It controls **lights only**. Your fans keep spinning at the same speed.
 - **OFF is remembered.** The app starts with Windows and keeps the lights off until you turn them on again.
 - ON starts a colour cycle. There are no other effects or colours.
@@ -34,13 +36,16 @@ You need Windows with .NET Framework 4.x, which is part of Windows 10 and 11. Th
 
 1. Open `FanLights.exe`. Administrator rights are not needed.
 2. Click the big button to turn the lights off or on.
-3. Closing the window keeps the app running near the clock. Right-click its icon there for **Turn on**, **Turn off**, **Open** and **Exit**.
+3. The window follows the Windows light or dark mode.
+4. Closing the window keeps the app running near the clock. Right-click its icon there for **Open Fan Lights**, **Turn lights on**, **Turn lights off** and **Exit**.
 
 Leave the app running while the lights are off. It sends OFF again every minute in case something else turns them on.
 
-The app cannot see your lights. "Lights are OFF" means that every command was sent without an error.
+The app cannot see your lights. "Lights are off" means that every command was sent without an error.
 
 For troubleshooting, `FanLights.exe --info` asks the controller for its name without changing the lights. The answer is written to `%APPDATA%\FanLights\log.txt`.
+
+To test the window after changing the code, run `powershell -ExecutionPolicy Bypass -File tests\test_window.ps1`. It uses a separate copy that cannot reach your lights.
 
 ## What it changes on your PC
 
